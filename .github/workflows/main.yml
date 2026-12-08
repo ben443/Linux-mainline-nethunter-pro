@@ -22,7 +22,7 @@ jobs:
     env:
       ARCH: arm64
       CROSS_COMPILE: aarch64-linux-gnu-
-      CCACHE_DIR: ${{ runner.temp }}/ccache
+      CCACHE_DIR: /tmp/ccache
       CCACHE_MAXSIZE: 2G
 
     steps:
