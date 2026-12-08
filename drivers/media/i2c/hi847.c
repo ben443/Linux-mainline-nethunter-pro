@@ -4,9 +4,12 @@
 #include <linux/acpi.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
+#include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
+#include <linux/regulator/consumer.h>
 #include <linux/unaligned.h>
 
 #include <media/v4l2-ctrls.h>
@@ -2167,9 +2170,17 @@ static const struct hi847_mode supported_modes[] = {
 	}
 };
 
+static const char * const hi847_supply_names[] = {
+	"avdd",
+	"dvdd",
+	"vddio",
+};
+
 struct hi847 {
 	struct device *dev;
 	struct clk *clk;
+	struct gpio_desc *reset_gpio;
+	struct regulator_bulk_data supplies[ARRAY_SIZE(hi847_supply_names)];
 
 	struct v4l2_subdev sd;
 	struct media_pad pad;
@@ -2480,12 +2491,13 @@ static const struct v4l2_ctrl_ops hi847_ctrl_ops = {
 
 static int hi847_init_controls(struct hi847 *hi847)
 {
+	struct v4l2_fwnode_device_properties props;
 	struct v4l2_ctrl_handler *ctrl_hdlr;
 	s64 exposure_max, h_blank;
 	int ret;
 
 	ctrl_hdlr = &hi847->ctrl_handler;
-	ret = v4l2_ctrl_handler_init(ctrl_hdlr, 8);
+	ret = v4l2_ctrl_handler_init(ctrl_hdlr, 10);
 	if (ret)
 		return ret;
 
@@ -2541,6 +2553,15 @@ static int hi847_init_controls(struct hi847 *hi847)
 	hi847->vflip = v4l2_ctrl_new_std(ctrl_hdlr, &hi847_ctrl_ops,
 					 V4L2_CID_VFLIP, 0, 1, 1, 0);
 
+	ret = v4l2_fwnode_device_parse(hi847->dev, &props);
+	if (ret)
+		return ret;
+
+	ret = v4l2_ctrl_new_fwnode_properties(ctrl_hdlr, &hi847_ctrl_ops,
+					      &props);
+	if (ret)
+		return ret;
+
 	if (ctrl_hdlr->error)
 		return ctrl_hdlr->error;
 
@@ -2584,10 +2605,13 @@ static int hi847_start_streaming(struct hi847 *hi847)
 
 	ret = hi847_write_reg(hi847, HI847_REG_MODE_TG,
 			      HI847_REG_VALUE_16BIT, HI847_REG_MODE_TG_ENABLE);
+	if (ret) {
+		dev_err(hi847->dev, "failed to enable timing generator");
+		return ret;
+	}
 
 	ret = hi847_write_reg(hi847, HI847_REG_MODE_SELECT,
 			      HI847_REG_VALUE_16BIT, HI847_MODE_STREAMING);
-
 	if (ret) {
 		dev_err(hi847->dev, "failed to set stream");
 		return ret;
@@ -2840,6 +2864,54 @@ check_hwcfg_error:
 	return ret;
 }
 
+static int hi847_power_on(struct device *dev)
+{
+	struct i2c_client *client = to_i2c_client(dev);
+	struct v4l2_subdev *sd = i2c_get_clientdata(client);
+	struct hi847 *hi847 = to_hi847(sd);
+	int ret;
+
+	gpiod_set_value_cansleep(hi847->reset_gpio, 1);
+
+	ret = regulator_bulk_enable(ARRAY_SIZE(hi847_supply_names),
+				    hi847->supplies);
+	if (ret) {
+		dev_err(dev, "failed to enable regulators: %d\n", ret);
+		return ret;
+	}
+
+	ret = clk_prepare_enable(hi847->clk);
+	if (ret) {
+		dev_err(dev, "failed to enable clock: %d\n", ret);
+		regulator_bulk_disable(ARRAY_SIZE(hi847_supply_names),
+				       hi847->supplies);
+		return ret;
+	}
+
+	usleep_range(1000, 1500);
+	gpiod_set_value_cansleep(hi847->reset_gpio, 0);
+	usleep_range(10000, 11000);
+
+	return 0;
+}
+
+static int hi847_power_off(struct device *dev)
+{
+	struct i2c_client *client = to_i2c_client(dev);
+	struct v4l2_subdev *sd = i2c_get_clientdata(client);
+	struct hi847 *hi847 = to_hi847(sd);
+
+	gpiod_set_value_cansleep(hi847->reset_gpio, 1);
+	clk_disable_unprepare(hi847->clk);
+	regulator_bulk_disable(ARRAY_SIZE(hi847_supply_names),
+			       hi847->supplies);
+
+	return 0;
+}
+
+static DEFINE_RUNTIME_DEV_PM_OPS(hi847_pm_ops, hi847_power_off,
+				 hi847_power_on, NULL);
+
 static void hi847_remove(struct i2c_client *client)
 {
 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
@@ -2849,6 +2921,9 @@ static void hi847_remove(struct i2c_client *client)
 	media_entity_cleanup(&sd->entity);
 	v4l2_ctrl_handler_free(sd->ctrl_handler);
 	pm_runtime_disable(hi847->dev);
+	if (!pm_runtime_status_suspended(hi847->dev))
+		hi847_power_off(hi847->dev);
+	pm_runtime_set_suspended(hi847->dev);
 	mutex_destroy(&hi847->mutex);
 }
 
@@ -2856,6 +2931,7 @@ static int hi847_probe(struct i2c_client *client)
 {
 	struct hi847 *hi847;
 	unsigned long freq;
+	unsigned int i;
 	int ret;
 
 	hi847 = devm_kzalloc(&client->dev, sizeof(*hi847), GFP_KERNEL);
@@ -2875,6 +2951,21 @@ static int hi847_probe(struct i2c_client *client)
 				     "external clock %lu is not supported\n",
 				     freq);
 
+	for (i = 0; i < ARRAY_SIZE(hi847_supply_names); i++)
+		hi847->supplies[i].supply = hi847_supply_names[i];
+
+	ret = devm_regulator_bulk_get(hi847->dev, ARRAY_SIZE(hi847_supply_names),
+				      hi847->supplies);
+	if (ret)
+		return dev_err_probe(hi847->dev, ret,
+				     "failed to get regulators\n");
+
+	hi847->reset_gpio = devm_gpiod_get_optional(hi847->dev, "reset",
+						    GPIOD_OUT_HIGH);
+	if (IS_ERR(hi847->reset_gpio))
+		return dev_err_probe(hi847->dev, PTR_ERR(hi847->reset_gpio),
+				     "failed to get reset GPIO\n");
+
 	ret = hi847_check_hwcfg(hi847->dev);
 	if (ret) {
 		dev_err(hi847->dev, "failed to get HW configuration: %d",
@@ -2883,10 +2974,15 @@ static int hi847_probe(struct i2c_client *client)
 	}
 
 	v4l2_i2c_subdev_init(&hi847->sd, client, &hi847_subdev_ops);
+
+	ret = hi847_power_on(hi847->dev);
+	if (ret)
+		return ret;
+
 	ret = hi847_identify_module(hi847);
 	if (ret) {
 		dev_err(hi847->dev, "failed to find sensor: %d", ret);
-		return ret;
+		goto probe_error_power_off;
 	}
 
 	mutex_init(&hi847->mutex);
@@ -2925,8 +3021,11 @@ probe_error_media_entity_cleanup:
 	media_entity_cleanup(&hi847->sd.entity);
 
 probe_error_v4l2_ctrl_handler_free:
-	v4l2_ctrl_handler_free(hi847->sd.ctrl_handler);
+	v4l2_ctrl_handler_free(&hi847->ctrl_handler);
 	mutex_destroy(&hi847->mutex);
+
+probe_error_power_off:
+	hi847_power_off(hi847->dev);
 
 	return ret;
 }
@@ -2940,10 +3039,18 @@ static const struct acpi_device_id hi847_acpi_ids[] = {
 MODULE_DEVICE_TABLE(acpi, hi847_acpi_ids);
 #endif
 
+static const struct of_device_id hi847_of_match[] = {
+	{ .compatible = "hynix,hi847" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, hi847_of_match);
+
 static struct i2c_driver hi847_i2c_driver = {
 	.driver = {
 		.name = "hi847",
+		.pm = pm_ptr(&hi847_pm_ops),
 		.acpi_match_table = ACPI_PTR(hi847_acpi_ids),
+		.of_match_table = hi847_of_match,
 	},
 	.probe = hi847_probe,
 	.remove = hi847_remove,

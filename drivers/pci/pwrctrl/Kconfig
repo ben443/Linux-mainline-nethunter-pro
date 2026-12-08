@@ -7,9 +7,14 @@ config PCI_PWRCTRL
 	tristate
 
 config PCI_PWRCTRL_PWRSEQ
-	tristate
+	tristate "PCI Power Control driver using Power Sequencing"
 	select POWER_SEQUENCING
 	select PCI_PWRCTRL
+	help
+	  Say Y here to enable the PCI Power Control driver backed by the
+	  power sequencing subsystem (used for QCA6390/WCN PCIe endpoints).
+	  Building this in allows PCIe link bring-up at boot while keeping
+	  firmware-loading Wi-Fi drivers such as ath11k_pci modular.
 
 config PCI_PWRCTRL_GENERIC
 	tristate "Generic PCI Power Control driver for PCI slots and endpoints"

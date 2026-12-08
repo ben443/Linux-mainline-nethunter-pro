@@ -796,6 +796,10 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 
 	connector = &sdev->connector;
 	ret = drm_connector_init(dev, connector, &simpledrm_connector_funcs,
+				 (of_node && of_property_present(of_node, "panel") &&
+				  (of_machine_is_compatible("samsung,r8q") ||
+				   of_machine_is_compatible("samsung,x1q"))) ?
+				 DRM_MODE_CONNECTOR_DSI :
 				 DRM_MODE_CONNECTOR_Unknown);
 	if (ret)
 		return ERR_PTR(ret);

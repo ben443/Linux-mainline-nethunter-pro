@@ -7,9 +7,11 @@
  */
 
 #include <linux/ascii85.h>
+#include <linux/dma-mapping.h>
 #include <linux/interconnect.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/kernel.h>
+#include <linux/of.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/pm_opp.h>
 #include <linux/slab.h>
@@ -25,6 +27,11 @@ static u64 address_space_size = 0;
 MODULE_PARM_DESC(address_space_size, "Override for size of processes private GPU address space");
 module_param(address_space_size, ullong, 0600);
 
+static int r8q_zap_dyn = -1;
+MODULE_PARM_DESC(r8q_zap_dyn,
+		 "Load zap shader from dynamic DMA memory instead of DT carveout (-1=auto on samsung,r8q, 0=off, 1=on)");
+module_param(r8q_zap_dyn, int, 0444);
+
 static bool zap_available = true;
 
 static int zap_shader_load_mdt(struct msm_gpu *gpu, const char *fwname,
@@ -37,7 +44,9 @@ static int zap_shader_load_mdt(struct msm_gpu *gpu, const char *fwname,
 	struct resource r;
 	phys_addr_t mem_phys;
 	ssize_t mem_size;
+	size_t alloc_size = 0;
 	void *mem_region = NULL;
+	bool use_dyn;
 	int ret;
 
 	if (!IS_ENABLED(CONFIG_ARCH_QCOM)) {
@@ -51,12 +60,23 @@ static int zap_shader_load_mdt(struct msm_gpu *gpu, const char *fwname,
 		return -ENODEV;
 	}
 
-	ret = of_reserved_mem_region_to_resource(np, 0, &r);
-	if (ret) {
-		zap_available = false;
-		return ret;
+	/*
+	 * On Samsung Galaxy S20 FE (r8q), loading the signed zap shader into
+	 * the fixed DT gpu_mem carveout triggers a TrustZone hard reset.
+	 * Use dynamically allocated contiguous 32-bit DMA memory instead.
+	 */
+	use_dyn = (r8q_zap_dyn > 0) ||
+		  (r8q_zap_dyn < 0 && of_machine_is_compatible("samsung,r8q"));
+
+	if (!use_dyn) {
+		ret = of_reserved_mem_region_to_resource(np, 0, &r);
+		if (ret) {
+			of_node_put(np);
+			zap_available = false;
+			return ret;
+		}
+		mem_phys = r.start;
 	}
-	mem_phys = r.start;
 
 	/*
 	 * Check for a firmware-name property.  This is the new scheme
@@ -73,6 +93,7 @@ static int zap_shader_load_mdt(struct msm_gpu *gpu, const char *fwname,
 	 * table.
 	 */
 	of_property_read_string_index(np, "firmware-name", 0, &signed_fwname);
+	of_node_put(np);
 	if (signed_fwname) {
 		fwname = signed_fwname;
 		ret = request_firmware_direct(&fw, fwname, gpu->dev->dev);
@@ -107,18 +128,35 @@ static int zap_shader_load_mdt(struct msm_gpu *gpu, const char *fwname,
 		goto out;
 	}
 
-	if (mem_size > resource_size(&r)) {
-		DRM_DEV_ERROR(dev,
-			"memory region is too small to load the MDT\n");
-		ret = -E2BIG;
-		goto out;
-	}
+	if (use_dyn) {
+		dma_addr_t dma_addr;
 
-	/* Allocate memory for the firmware image */
-	mem_region = memremap(mem_phys, mem_size,  MEMREMAP_WC);
-	if (!mem_region) {
-		ret = -ENOMEM;
-		goto out;
+		alloc_size = PAGE_ALIGN(mem_size);
+		mem_region = dma_alloc_attrs(dev, alloc_size, &dma_addr,
+					     GFP_KERNEL | GFP_DMA32,
+					     DMA_ATTR_FORCE_CONTIGUOUS);
+		if (!mem_region) {
+			ret = -ENOMEM;
+			goto out;
+		}
+		mem_phys = dma_addr;
+		dev_info(dev, "using dynamic zap shader buffer %pa (%#zx)\n",
+			 &mem_phys, alloc_size);
+	} else {
+		if (mem_size > resource_size(&r)) {
+			DRM_DEV_ERROR(dev,
+				"memory region is too small to load the MDT\n");
+			ret = -E2BIG;
+			goto out;
+		}
+
+		alloc_size = mem_size;
+		/* Allocate memory for the firmware image */
+		mem_region = memremap(mem_phys, mem_size, MEMREMAP_WC);
+		if (!mem_region) {
+			ret = -ENOMEM;
+			goto out;
+		}
 	}
 
 	/*
@@ -132,14 +170,14 @@ static int zap_shader_load_mdt(struct msm_gpu *gpu, const char *fwname,
 	 */
 	if (signed_fwname || (to_adreno_gpu(gpu)->fwloc == FW_LOCATION_LEGACY)) {
 		ret = qcom_mdt_load(dev, fw, fwname, pasid,
-				mem_region, mem_phys, mem_size, NULL);
+				mem_region, mem_phys, alloc_size, NULL);
 	} else {
 		char *newname;
 
 		newname = kasprintf(GFP_KERNEL, "qcom/%s", fwname);
 
 		ret = qcom_mdt_load(dev, fw, newname, pasid,
-				mem_region, mem_phys, mem_size, NULL);
+				mem_region, mem_phys, alloc_size, NULL);
 		kfree(newname);
 	}
 	if (ret)
@@ -158,7 +196,12 @@ static int zap_shader_load_mdt(struct msm_gpu *gpu, const char *fwname,
 		DRM_DEV_ERROR(dev, "Unable to authorize the image\n");
 
 out:
-	if (mem_region)
+	/*
+	 * For the dynamic allocation path, qcom_mdt_load() may have already
+	 * handed ownership of mem_phys to TrustZone via qcom_scm_pas_mem_setup(),
+	 * so keep the small buffer reserved rather than returning it to Linux.
+	 */
+	if (!use_dyn && mem_region)
 		memunmap(mem_region);
 
 	release_firmware(fw);

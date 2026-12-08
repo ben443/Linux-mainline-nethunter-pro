@@ -43,6 +43,9 @@ must permit its push. Outputs replace the previous files in each directory,
 but older binaries remain in Git history. Publishing fails if any individual
 file exceeds GitHub's 100 MiB limit; larger outputs need Git LFS or releases.
 
+For Samsung Galaxy S20 FE 5G (r8q) hardware status, firmware layout, build
+instructions, and USB OTG role switching, see R8Q.md.
+
 
 Who Are You?
 ============

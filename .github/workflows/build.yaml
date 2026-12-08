@@ -16,9 +16,14 @@ jobs:
   build-kernel:
     name: Build sm8250 Kernel
     runs-on: ubuntu-latest
+    concurrency:
+      group: build-kernel-modules-${{ github.ref }}
+      cancel-in-progress: true
     env:
       ARCH: arm64
       CROSS_COMPILE: aarch64-linux-gnu-
+      CCACHE_DIR: ${{ runner.temp }}/ccache
+      CCACHE_MAXSIZE: 3G
 
     steps:
       - name: Checkout kernel source
@@ -28,15 +33,29 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential bc bison flex libssl-dev \
-            libelf-dev gcc-aarch64-linux-gnu cpio kmod
+            libelf-dev gcc-aarch64-linux-gnu cpio kmod ccache
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ runner.os }}-ccache-kernel-modules-${{ hashFiles('arch/arm64/configs/samsung_defconfig') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-ccache-kernel-modules-${{ hashFiles('arch/arm64/configs/samsung_defconfig') }}-
+            ${{ runner.os }}-ccache-kernel-modules-
 
       - name: Configure Kernel
         run: |
           make samsung_defconfig
+          ./scripts/config --file .config --set-str INITRAMFS_SOURCE ""
+          make olddefconfig
 
       - name: Compile Kernel, DTBs, and Modules
         run: |
-          make -j$(nproc) Image.gz dtbs modules
+          ccache --zero-stats
+          make -j$(nproc) CC="ccache aarch64-linux-gnu-gcc" Image.gz dtbs modules
+          test -s arch/arm64/boot/dts/qcom/sm8250-samsung-r8q.dtb
+          ccache --show-stats
 
       - name: Build initramfs with kernel modules
         run: |
