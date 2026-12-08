@@ -32,7 +32,7 @@ builds, commit their artifacts back to the same branch:
 
 * builds/sm8250/kernel/: Image.gz and sm8250 DTBs from main.yml.
 * builds/sm8250/kernel-modules/: Image.gz, sm8250 DTBs, bootable Kali arm64
-  initrd.img, and modules.tar.gz from build.yaml.
+  initrd.img (with unl0kr), modules.tar.gz, and boot-r8q.img from build.yaml.
 
 Each directory contains source-commit.txt identifying the built source.
 Workflow-run artifact downloads remain available. Pull-request builds never

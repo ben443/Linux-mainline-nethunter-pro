@@ -8,6 +8,12 @@ on:
   pull_request:
     branches: [ main, master, kali/master ]
   workflow_dispatch:
+    inputs:
+      r8q_cmdline:
+        description: "Kernel command line for boot-r8q.img"
+        required: false
+        default: "root=/dev/sda36 rw rootwait console=tty0 clk_ignore_unused pd_ignore_unused"
+        type: string
 
 permissions:
   contents: read
@@ -33,7 +39,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential bc bison flex libssl-dev \
-            libelf-dev gcc-aarch64-linux-gnu cpio kmod ccache
+            libelf-dev gcc-aarch64-linux-gnu cpio kmod ccache mkbootimg
 
       - name: Restore ccache
         uses: actions/cache@v4
@@ -84,49 +90,48 @@ jobs:
           # Archive the full /lib/modules tree for extracting onto the Kali rootfs.
           tar -C "$staging_dir" -czf modules.tar.gz lib/modules
 
-          # Build a real bootable Kali arm64 initramfs-tools initrd.img.
+          # Build a real bootable Kali arm64 initramfs-tools initrd.img with unl0kr.
           docker run --rm --platform linux/arm64 \
             -e KERNEL_RELEASE="$kernel_release" \
             -e HOST_UID="$(id -u)" \
             -e HOST_GID="$(id -g)" \
             -v "$staging_dir/lib/modules:/usr/lib/modules:ro" \
             -v "$PWD:/out" \
-            kalilinux/kali-rolling bash -euo pipefail -c '
-              export DEBIAN_FRONTEND=noninteractive
-              apt-get update
-              apt-get install -y --no-install-recommends \
-                initramfs-tools \
-                busybox \
-                udev \
-                kmod \
-                e2fsprogs \
-                f2fs-tools \
-                dosfstools \
-                util-linux \
-                cryptsetup-initramfs
-
-              # Use gzip for U-Boot, Mu-Silicium, and Android boot.img compatibility.
-              sed -i "s/^COMPRESS=.*/COMPRESS=gzip/" /etc/initramfs-tools/initramfs.conf
-              echo "RESUME=none" > /etc/initramfs-tools/conf.d/resume
-
-              if [ ! -d "/lib/modules/$KERNEL_RELEASE" ] && [ -d "/usr/lib/modules/$KERNEL_RELEASE" ]; then
-                mkdir -p /lib/modules
-                ln -s "/usr/lib/modules/$KERNEL_RELEASE" "/lib/modules/$KERNEL_RELEASE"
-              fi
-
-              mkinitramfs -o /out/initrd.img "$KERNEL_RELEASE"
-              chown "$HOST_UID:$HOST_GID" /out/initrd.img
-              chmod 0644 /out/initrd.img
-            '
+            kalilinux/kali-rolling bash /out/scripts/build-nethunter-initrd.sh
 
           test -s initrd.img
           test -s modules.tar.gz
           ls -lh initrd.img modules.tar.gz
 
-          # Verify initrd.img is a valid gzip cpio archive with /init and kernel modules metadata.
+          # Verify initrd.img is a valid gzip cpio archive with /init, unl0kr, and modules.dep.
           initrd_list="$(gzip -dc initrd.img | cpio -t 2>/dev/null)"
           grep -qx 'init' <<< "$initrd_list"
           grep -q "lib/modules/$kernel_release/modules.dep" <<< "$initrd_list"
+          grep -q 'bin/unl0kr' <<< "$initrd_list"
+
+      - name: Build Android boot image for r8q (boot-r8q.img)
+        env:
+          BOOT_CMDLINE: ${{ inputs.r8q_cmdline || 'root=/dev/sda36 rw rootwait console=tty0 clk_ignore_unused pd_ignore_unused' }}
+        run: |
+          set -euo pipefail
+
+          mkbootimg \
+            --header_version 2 \
+            --pagesize 4096 \
+            --base 0x00000000 \
+            --kernel_offset 0x00008000 \
+            --ramdisk_offset 0x01000000 \
+            --second_offset 0x00000000 \
+            --tags_offset 0x00000100 \
+            --dtb_offset 0x01f00000 \
+            --kernel arch/arm64/boot/Image.gz \
+            --ramdisk initrd.img \
+            --dtb arch/arm64/boot/dts/qcom/sm8250-samsung-r8q.dtb \
+            --cmdline "$BOOT_CMDLINE" \
+            -o boot-r8q.img
+
+          test -s boot-r8q.img
+          ls -lh boot-r8q.img
 
       - name: Upload Kernel Image (Image.gz)
         uses: actions/upload-artifact@v4
@@ -154,6 +159,13 @@ jobs:
         with:
           name: sm8250-modules
           path: modules.tar.gz
+          if-no-files-found: error
+
+      - name: Upload Android Boot Image for r8q (boot-r8q.img)
+        uses: actions/upload-artifact@v4
+        with:
+          name: sm8250-boot-r8q
+          path: boot-r8q.img
           if-no-files-found: error
 
   commit-builds:
