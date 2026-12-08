@@ -57,25 +57,76 @@ jobs:
           test -s arch/arm64/boot/dts/qcom/sm8250-samsung-r8q.dtb
           ccache --show-stats
 
-      - name: Build initramfs with kernel modules
+      - name: Set up QEMU for arm64
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Build Kali NetHunter Pro initrd.img and modules tarball
         run: |
           set -euo pipefail
 
-          staging_dir="$PWD/initramfs_staging"
+          staging_dir="$PWD/modules_staging"
           kernel_release="$(make -s kernelrelease)"
-          rm -rf "$staging_dir"
+          rm -rf "$staging_dir" initrd.img modules.tar.gz
           mkdir -p "$staging_dir"
 
-          make modules_install INSTALL_MOD_PATH="$staging_dir"
+          # Strip debug symbols so modules and initrd stay compact and fast to load.
+          make modules_install INSTALL_MOD_PATH="$staging_dir" INSTALL_MOD_STRIP=1
 
-          # Remove build-tree links; keep the installed modules and depmod metadata.
+          # Remove build-tree symlinks; keep the installed modules and depmod metadata.
           rm -f "$staging_dir/lib/modules/$kernel_release/build" \
                 "$staging_dir/lib/modules/$kernel_release/source"
 
+          test -s "$staging_dir/lib/modules/$kernel_release/modules.dep"
           test -n "$(find "$staging_dir/lib/modules/$kernel_release" -type f -name '*.ko*' -print -quit)"
 
-          # Pack the staged /lib/modules tree into a compressed newc initramfs.
-          (cd "$staging_dir" && find . -print0 | cpio --null --quiet -o -H newc) | gzip -9 > initramfs.img
+          # Archive the full /lib/modules tree for extracting onto the Kali rootfs.
+          tar -C "$staging_dir" -czf modules.tar.gz lib/modules
+
+          # Build a real bootable Kali arm64 initramfs-tools initrd.img.
+          docker run --rm --platform linux/arm64 \
+            -e KERNEL_RELEASE="$kernel_release" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            -v "$staging_dir/lib/modules:/usr/lib/modules:ro" \
+            -v "$PWD:/out" \
+            kalilinux/kali-rolling bash -euo pipefail -c '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                initramfs-tools \
+                busybox \
+                udev \
+                kmod \
+                e2fsprogs \
+                f2fs-tools \
+                dosfstools \
+                util-linux \
+                cryptsetup-initramfs
+
+              # Use gzip for U-Boot, Mu-Silicium, and Android boot.img compatibility.
+              sed -i "s/^COMPRESS=.*/COMPRESS=gzip/" /etc/initramfs-tools/initramfs.conf
+              echo "RESUME=none" > /etc/initramfs-tools/conf.d/resume
+
+              if [ ! -d "/lib/modules/$KERNEL_RELEASE" ] && [ -d "/usr/lib/modules/$KERNEL_RELEASE" ]; then
+                mkdir -p /lib/modules
+                ln -s "/usr/lib/modules/$KERNEL_RELEASE" "/lib/modules/$KERNEL_RELEASE"
+              fi
+
+              mkinitramfs -o /out/initrd.img "$KERNEL_RELEASE"
+              chown "$HOST_UID:$HOST_GID" /out/initrd.img
+              chmod 0644 /out/initrd.img
+            '
+
+          test -s initrd.img
+          test -s modules.tar.gz
+          ls -lh initrd.img modules.tar.gz
+
+          # Verify initrd.img is a valid gzip cpio archive with /init and kernel modules metadata.
+          initrd_list="$(gzip -dc initrd.img | cpio -t 2>/dev/null)"
+          grep -qx 'init' <<< "$initrd_list"
+          grep -q "lib/modules/$kernel_release/modules.dep" <<< "$initrd_list"
 
       - name: Upload Kernel Image (Image.gz)
         uses: actions/upload-artifact@v4
@@ -91,11 +142,18 @@ jobs:
           path: arch/arm64/boot/dts/qcom/sm8250*.dtb
           if-no-files-found: error
 
-      - name: Upload Initramfs (initramfs.img)
+      - name: Upload Kali NetHunter Pro Initrd (initrd.img)
         uses: actions/upload-artifact@v4
         with:
-          name: sm8250-initramfs
-          path: initramfs.img
+          name: sm8250-initrd
+          path: initrd.img
+          if-no-files-found: error
+
+      - name: Upload Kernel Modules Tarball (modules.tar.gz)
+        uses: actions/upload-artifact@v4
+        with:
+          name: sm8250-modules
+          path: modules.tar.gz
           if-no-files-found: error
 
   commit-builds:

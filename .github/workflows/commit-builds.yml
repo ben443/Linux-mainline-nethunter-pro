@@ -46,7 +46,7 @@ jobs:
           required_files=("$ARTIFACT_DIR/Image.gz")
           case "$BUILD_VARIANT" in
             kernel) ;;
-            kernel-modules) required_files+=("$ARTIFACT_DIR/initramfs.img") ;;
+            kernel-modules) required_files+=("$ARTIFACT_DIR/initrd.img" "$ARTIFACT_DIR/modules.tar.gz") ;;
             *) echo "::error::Unsupported build variant: $BUILD_VARIANT"; exit 1 ;;
           esac
           shopt -s nullglob

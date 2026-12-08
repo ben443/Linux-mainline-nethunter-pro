@@ -48,7 +48,12 @@ Key build outputs for `r8q`:
 - Kernel image: `arch/arm64/boot/Image.gz`
 - Device Tree Blob: `arch/arm64/boot/dts/qcom/sm8250-samsung-r8q.dtb`
 
-Automated CI builds also publish outputs under `builds/sm8250/kernel/` and `builds/sm8250/kernel-modules/`.
+Automated CI builds publish outputs under `builds/sm8250/kernel/` (`Image.gz` + DTBs) and `builds/sm8250/kernel-modules/` (`Image.gz`, DTBs, bootable Kali `arm64` `initrd.img`, and `modules.tar.gz`). To install the kernel modules onto your Kali rootfs:
+
+```bash
+sudo tar -C / -xzf modules.tar.gz
+sudo depmod -a 7.1.5-r8q-nhpro
+```
 
 ## USB OTG Role Switching (NetHunter Pro)
 
